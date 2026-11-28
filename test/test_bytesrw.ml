@@ -384,7 +384,85 @@ let test_reader_of_slice =
   eq_slices (r ~first:1 ~slice_length:(Some 1) ()) ["l"; "a"];
   eq_slices (r ~first:1 ~slice_length:(Some 2) ()) ["la"] ~__POS__;
   eq_slices (r ~first:1 ~slice_length:(Some 5) ()) ["la"] ~__POS__;
+  ()
 
+let test_reader_detach_newline =
+  Test.test "Bytes.Reader.detach_newline" @@ fun () ->
+  let test_detach ?__POS__ els s spec =
+    let es = Bytes.Reader.endlines els in
+    Test.(pair T.string T.string)
+      (Bytes.Reader.detach_endline es s) spec ?__POS__
+  in
+  test_detach Lf "ab\n" ("ab", "\n") ~__POS__;
+  test_detach Lf "\nab" ("\nab", "") ~__POS__;
+  test_detach Crlf "ab\r" ("ab\r", "") ~__POS__;
+  test_detach Crlf "ab\n" ("ab\n", "") ~__POS__;
+  test_detach Crlf "ab\r\n" ("ab", "\r\n") ~__POS__;
+  test_detach Crlf "ab\r\nc" ("ab\r\nc", "") ~__POS__;
+  test_detach Cr_lf_crlf "ab\r" ("ab", "\r") ~__POS__;
+  test_detach Cr_lf_crlf "ab\n" ("ab", "\n") ~__POS__;
+  test_detach Cr_lf_crlf "ab\r\n" ("ab", "\r\n") ~__POS__;
+  test_detach Cr_lf_crlf "ab\n\r" ("ab\n", "\r") ~__POS__;
+  test_detach Nlf "ab\r" ("ab", "\r") ~__POS__;
+  test_detach Nlf "ab\n" ("ab", "\n") ~__POS__;
+  test_detach Nlf "ab\r\n" ("ab", "\r\n") ~__POS__;
+  test_detach Nlf "ab\u{0085}" ("ab", "\u{0085}") ~__POS__;
+  test_detach Nlf "ab\u{0086}" ("ab\u{0086}", "") ~__POS__;
+  test_detach Readline "ab\r" ("ab", "\r") ~__POS__;
+  test_detach Readline "ab\n" ("ab", "\n") ~__POS__;
+  test_detach Readline "ab\r\n" ("ab", "\r\n") ~__POS__;
+  test_detach Readline "ab\u{0085}" ("ab", "\u{0085}") ~__POS__;
+  test_detach Readline "ab\u{000C}" ("ab", "\u{000C}") ~__POS__;
+  test_detach Readline "ab\u{2028}" ("ab", "\u{2028}") ~__POS__;
+  test_detach Readline "ab\u{2029}" ("ab", "\u{2029}") ~__POS__;
+  test_detach Readline "ab\u{2030}" ("ab\u{2030}", "") ~__POS__;
+  test_detach Readline "ab\u{2030}" ("ab\u{2030}", "") ~__POS__;
+  ()
+
+let test_fold_lines =
+  Test.test "Bytes.Reader.fold_lines" @@ fun () ->
+  let t ?__POS__ (es : Bytes.Reader.endline_convention) ~drop input split =
+    let es = Bytes.Reader.endlines es in
+    let f i acc l = (i, l) :: acc in
+    Test.range ~first:1 ~last:5 @@ fun slice_length ->
+    let r = Bytes.Reader.of_string ~slice_length input in
+    Test.(list T.(pair int string)) ?__POS__
+      (List.rev
+         (Bytes.Reader.fold_lines es ~drop_endlines:drop f [] r)) split
+  in
+  t Lf ~drop:true "" [] ~__POS__;
+  t Lf ~drop:true "hello" [1, "hello"] ~__POS__;
+  t Lf ~drop:true "hello\n" [1, "hello"] ~__POS__;
+  t Lf ~drop:true "\nhello" [1, ""; 2, "hello"] ~__POS__;
+  t Lf ~drop:true "hello\nworld" [1, "hello"; 2, "world"] ~__POS__;
+  t Lf ~drop:true "hello\n\nworld" [1, "hello"; 2, ""; 3, "world"] ~__POS__;
+  t Crlf ~drop:true "hello\r\nworld" [1, "hello"; 2, "world"] ~__POS__;
+  t Crlf ~drop:true "hello\r\n\r\nworld" [1, "hello"; 2, ""; 3, "world"]
+    ~__POS__;
+  t Crlf ~drop:true "hello\r\nworld\r\n" [1, "hello"; 2, "world"] ~__POS__;
+  t Crlf ~drop:true "hello\r\nworld\r" [1, "hello"; 2, "world\r"] ~__POS__;
+  t Crlf ~drop:true "hel\rlo\r\nworld\r" [1, "hel\rlo"; 2, "world\r"] ~__POS__;
+  t Crlf ~drop:true "hello\r\r\nworld\r" [1, "hello\r"; 2, "world\r"] ~__POS__;
+  t (Endlines [Uchar (Uchar.of_int 0x2028)]) ~drop:true
+    "hello\u{2028}world\u{2028}there"
+      [1, "hello"; 2, "world"; 3, "there"];
+  t Cr_lf_crlf ~drop:true "hello\nworld\nthere\n!\n"
+    [1, "hello"; 2, "world"; 3, "there"; 4, "!"] ~__POS__;
+  t Cr_lf_crlf ~drop:true "hello\nworld\rthere\r\n!\r\n"
+    [1, "hello"; 2, "world"; 3, "there"; 4, "!"] ~__POS__;
+  t Nlf ~drop:true "hello\u{0085}world\nthere\r"
+    [1, "hello"; 2, "world"; 3, "there"] ~__POS__;
+  t Readline ~drop:true "hello\u{2028}world\u{2029}there"
+    [1, "hello"; 2, "world"; 3, "there"];
+  t Lf ~drop:true "" [] ~__POS__;
+  t Lf ~drop:true "\n" [1, ""] ~__POS__;
+  t Lf ~drop:true "\n\n" [1, ""; 2, ""] ~__POS__;
+  t Lf ~drop:false "hello\nworld" [1, "hello\n"; 2, "world"] ~__POS__;
+  t Lf ~drop:false "hello\n" [1, "hello\n"] ~__POS__;
+  t Lf ~drop:false "hello\n\nworld" [1, "hello\n"; 2, "\n"; 3, "world"]
+    ~__POS__;
+  t Cr_lf_crlf ~drop:false "hello\nworld\rthere\r\n!\r\n"
+    [1, "hello\n"; 2, "world\r"; 3, "there\r\n"; 4, "!\r\n"] ~__POS__;
   ()
 
 let test_writer_limit =

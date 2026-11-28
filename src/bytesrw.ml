@@ -588,6 +588,322 @@ module Bytes = struct
 
     let pp ppf r =
       Format.fprintf ppf "@[<1><reader pos:%d slice:%d>@]" r.pos r.slice_length
+
+    (* Lines *)
+
+    module Bytes_matcher (* with a trie *) : sig
+      type t
+      val make : string list -> t
+      val is_fail : t -> bool
+      val accept : t -> string (* "" if no match *)
+      val add_byte : t -> Char.t -> t
+    end = struct
+      type t = { accept : string; next : (char * t) array }
+      let empty = { accept = ""; next = [||] }
+      let fail = { accept = ""; next = [||] }
+      let[@inline] is_fail n = n == fail
+      let[@inline] accept n = n.accept
+
+      let add_byte { next } byte = match Array.length next with
+      | 0 -> fail
+      | 1 ->
+          let b, n = Array.get next 0 in
+          if Char.equal byte b then n else fail
+      | 2 ->
+          let b, n = Array.get next 0 in
+          if Char.equal byte b then n else
+          let b, n = Array.get next 1 in
+          if Char.equal byte b then n else fail
+      | 3 ->
+          let b, n = Array.get next 0 in
+          if Char.equal byte b then n else
+          let b, n = Array.get next 1 in
+          if Char.equal byte b then n else
+          let b, n = Array.get next 2 in
+          if Char.equal byte b then n else fail
+      | 4 ->
+          let b, n = Array.get next 0 in
+          if Char.equal byte b then n else
+          let b, n = Array.get next 1 in
+          if Char.equal byte b then n else
+          let b, n = Array.get next 2 in
+          if Char.equal byte b then n else
+          let b, n = Array.get next 3 in
+          if Char.equal byte b then n else fail
+      | 5 -> (* This is the out-degree of the initial node of readline *)
+          let b, n = Array.get next 0 in
+          if Char.equal byte b then n else
+          let b, n = Array.get next 1 in
+          if Char.equal byte b then n else
+          let b, n = Array.get next 2 in
+          if Char.equal byte b then n else
+          let b, n = Array.get next 3 in
+          if Char.equal byte b then n else
+          let b, n = Array.get next 4 in
+          if Char.equal byte b then n else fail
+      | len ->
+          (* Binary search *)
+          let left = ref 0 and right = ref (len - 1) and result = ref (-1) in
+          while !left <= !right && !result == -1 do
+            let mid = !left + (!right - !left) / 2 in
+            let b, n = Array.get next mid in
+            let cmp = Char.compare byte b in
+            if cmp = 0 then result := mid else
+            if cmp < 0 then right := mid - 1 else left := mid + 1
+          done;
+          if !result = -1 then fail else snd (Array.get next !result)
+
+      let make pats =
+        let append_edge next edge =
+          let len = Array.length next in
+          let init i = if i < len then Array.get next i else edge in
+          let a = Array.init (len + 1) init in
+          Array.sort Stdlib.compare a; a
+        in
+        let rec add_pat ({accept; next} as here) s i =
+          if i = String.length s then { accept = s; next } else
+          let byte = String.get s i in
+          let n =
+            match Array.find_index (fun (b, _) -> Char.equal byte b) next with
+            | None -> -1 | Some i -> i
+          in
+          let node = if n = -1 then empty else snd (Array.get next n) in
+          let edge = byte, add_pat node s (i + 1) in
+          if n = -1
+          then { accept; next = append_edge next edge }
+          else (Array.set next n edge; here)
+        in
+        List.fold_left (fun acc s -> add_pat acc s 0) empty pats
+    end
+
+    let utf_8_of_uchar u =
+      let bytes = Bytes.create (Uchar.utf_8_byte_length u) in
+      ignore (Bytes.set_utf_8_uchar bytes 0 u);
+      Bytes.unsafe_to_string bytes
+
+    type endline = Crlf | Uchar of Uchar.t
+    type endline_convention =
+    | Lf | Crlf | Lf_crlf | Cr_lf_crlf | Nlf | Readline
+    | Endlines of endline list
+
+    type endlines = One of string | Many of Bytes_matcher.t
+
+    let lf = "\n"
+    let crlf = "\r\n"
+    let lf_crlf = [lf; crlf]
+    let cr_lf_crlf = "\r" :: lf_crlf
+    let nlf = "\u{0085}" :: cr_lf_crlf
+    let readline = "\u{000C}" :: "\u{2028}" :: "\u{2029}" :: nlf
+
+    let lf = One lf
+    let crlf' = One crlf
+    let lf_crlf = Many (Bytes_matcher.make lf_crlf)
+    let cr_lf_crlf = Many (Bytes_matcher.make cr_lf_crlf)
+    let nlf = Many (Bytes_matcher.make nlf)
+    let readline = Many (Bytes_matcher.make readline)
+
+    let endlines = function
+    | Lf -> lf | Crlf -> crlf' | Lf_crlf -> lf_crlf | Cr_lf_crlf -> cr_lf_crlf
+    | Nlf -> nlf | Readline -> readline
+    | Endlines [] -> invalid_arg "Invalid endline list: []"
+    | Endlines [Crlf] -> crlf'
+    | Endlines [Uchar u] -> One (utf_8_of_uchar u)
+    | Endlines es ->
+        let pat = function Uchar u -> utf_8_of_uchar u | Crlf -> crlf in
+        Many (Bytes_matcher.make (List.map pat es))
+
+    (* Note. We are searching for the encodings of single UTF-8 characters or
+       the sequence CRLF. UTF-8 encodings are prefix-free and the first
+       byte of an encoding cannot occur later in the same encoding. This
+       means that on mismatches we don't need to backtrack to earlier
+       positions except when we have both CR and CRLF. The latter is
+       handled in an ad-hoc manner in [find_endline_many] *)
+
+    let find_endline_many m s ~start =
+      let slen = String.length s in
+      if start >= slen then slen, "" else
+      let i = ref start and el = ref "" and state = ref m in
+      while (!i < slen && String.is_empty !el) do
+        let next = Bytes_matcher.add_byte !state (String.unsafe_get s !i) in
+        if Bytes_matcher.is_fail next
+        then (if !state == m then incr i else state := m) else
+        match Bytes_matcher.accept next with
+        | "" -> incr i; state := next
+        | "\r" as endline when !i + 1 < slen ->
+            (* Handle a possible CRLF *)
+            let next' =
+              Bytes_matcher.add_byte next (String.unsafe_get s (!i + 1))
+            in
+            let accept = Bytes_matcher.accept next' in
+            if String.is_empty accept
+            then (incr i; el := endline)
+            else (i := !i + 2; el := accept) (* can only be CRLF *)
+        | endline -> incr i; el := endline
+      done;
+      if String.is_empty !el then slen, "" else (!i - (String.length !el)), !el
+
+    (* Detaching newlines *)
+
+    let detach_endline els =
+      let detach_endline_one el s =
+        if String.ends_with ~suffix:el s
+        then String.sub s 0 (String.length s - String.length el), el
+        else s, ""
+      in
+      let detach_endline_many m s =
+        let rec loop m s i slen =
+          let el_first, el = find_endline_many m s ~start:i in
+          if el_first >= slen then s, "" else
+          let next = el_first + String.length el in
+          if next = slen
+          then String.sub s 0 (String.length s - String.length el), el
+          else loop m s next slen
+        in
+        let slen = String.length s in
+        let start = slen - 4 in
+        let start = if start < 0 then 0 else start in
+        loop m s start slen
+      in
+      match els with
+      | One el -> detach_endline_one el
+      | Many m -> detach_endline_many m
+
+    let partial_fold_lines_one_char el ~drop_endlines f acc r =
+      let s = ref (read r) in
+      let buf = Buffer.create 1024 in
+      let lineno = ref 1 and acc = ref acc in
+      while not (Slice.is_eod !s) do
+        let bytes = Slice.bytes !s in
+        let first = Slice.first !s and last = Slice.last !s in
+        let i = ref first and stop = ref false in
+        while !i <= last && not !stop
+        do (if Bytes.unsafe_get bytes !i = el then stop := true); incr i; done;
+        if not !stop
+        then (Slice.add_to_buffer buf !s; s := read r)
+        else begin
+          let mlen = !i - first in
+          let rest = Slice.drop_first mlen !s in
+          let llen = if drop_endlines then mlen - 1 else mlen in
+          Buffer.add_subbytes buf bytes first llen;
+          begin match f !lineno !acc (Buffer.contents buf) with
+          | Either.Right a ->
+              Option.iter (push_back r) rest;
+              s := Slice.eod; acc := a
+          | Either.Left a ->
+              s := (match rest with None -> read r | Some s -> s);
+              Buffer.clear buf; incr lineno; acc := a
+          end
+        end
+      done;
+      if Buffer.length buf <> 0
+      then Either.retract (f !lineno !acc (Buffer.contents buf))
+      else !acc
+
+    type 'a state = Scanning | Matching of 'a | After_endline of string * int
+
+    let scan_one el s ~state =
+      if Slice.is_eod s then Scanning else
+      let bytes = Slice.bytes s in
+      let first = Slice.first s and last = Slice.last s in
+      let i = ref first and k = ref state in
+      while !i <= last && !k < String.length el do
+        if Bytes.unsafe_get bytes !i = String.unsafe_get el !k
+        then (incr i; incr k) else
+        if !k = 0 then incr i else k := 0
+      done;
+      match !k with
+      | 0 -> Scanning
+      | k when k = String.length el -> After_endline (el, (!i - first))
+      | k -> Matching k
+
+    let scan_many m s ~state =
+      (* Handle the case where we had an '\r' at the end of last slice *)
+      if Bytes_matcher.accept state = "\r" then begin
+        let accept =
+          if Slice.is_eod s then "" else
+          let b = Bytes.get (Slice.bytes s) (Slice.first s) in
+          Bytes_matcher.accept (Bytes_matcher.add_byte state b)
+        in
+        if String.is_empty accept
+        then After_endline ("\r", 0)
+        else After_endline (accept, 1) (* can only be CRLF *)
+      end else
+      if Slice.is_eod s then Scanning else
+      let bytes = Slice.bytes s in
+      let first = Slice.first s and last = Slice.last s in
+      let i = ref first and el = ref "" and state = ref state in
+      while (!i <= last && String.is_empty !el) do
+        let next = Bytes_matcher.add_byte !state (Bytes.unsafe_get bytes !i) in
+        if Bytes_matcher.is_fail next
+        then (if !state == m then incr i else state := m) else
+        match Bytes_matcher.accept next with
+        | "" -> incr i; state := next
+        | "\r" as endline when !i + 1 <= last ->
+            (* Handle a possible CRLF directly *)
+            let next' =
+              Bytes_matcher.add_byte next (Bytes.unsafe_get bytes (!i + 1))
+            in
+            let accept = Bytes_matcher.accept next' in
+            if String.is_empty accept
+            then (incr i; el := endline)
+            else (i := !i + 2; el := accept) (* can only be CRLF *)
+        | endline -> incr i; el := endline; state := next
+      done;
+      if String.is_empty !el
+      then (if !state == m then Scanning else Matching !state) else
+      if !el = "\r" && !i > last then (* delay for CRLF *) Matching !state else
+      After_endline (!el, !i - first)
+
+    let partial_fold_lines scan init ~drop_endlines f acc r =
+      let rec loop buf ~init ~state ~drop_endlines f lineno acc r s =
+        match scan s ~state with
+        | Scanning ->
+            if Slice.is_eod s then begin
+              if Buffer.length buf <> 0
+              then Either.retract (f lineno acc (Buffer.contents buf))
+              else acc
+            end else begin
+              Slice.add_to_buffer buf s;
+              let next = read r in
+              loop buf ~init ~state:init ~drop_endlines f lineno acc r next
+            end
+        | After_endline (el, i) ->
+            let rest = Slice.drop_first i s in
+            let () = match Slice.take_first i s with
+            | None -> () | Some s -> Slice.add_to_buffer buf s;
+            in
+            if drop_endlines
+            then Buffer.truncate buf (Buffer.length buf - String.length el);
+            begin match f lineno acc (Buffer.contents buf) with
+            | Either.Right acc -> Option.iter (push_back r) rest; acc
+            | Either.Left acc ->
+                let next = match rest with None -> read r | Some s -> s in
+                Buffer.clear buf;
+                loop buf ~init ~state:init ~drop_endlines f (lineno + 1) acc r
+                  next
+            end
+        | Matching state ->
+            Slice.add_to_buffer buf s;
+            let next = read r in
+            loop buf ~init ~state ~drop_endlines f lineno acc r next
+      in
+      let buf = Buffer.create 1024 in
+      loop buf ~init ~state:init ~drop_endlines f 1 acc r (read r)
+
+    let partial_fold_lines es ~drop_endlines f acc r = match es with
+    | Many m -> partial_fold_lines (scan_many m) m ~drop_endlines f acc r
+    | One el ->
+        if String.length el = 1
+        then partial_fold_lines_one_char el.[0] ~drop_endlines f acc r
+        else partial_fold_lines (scan_one el) 0 ~drop_endlines f acc r
+
+    let fold_lines es ~drop_endlines f acc r =
+      let f n acc s = Either.Left (f n acc s) in
+      partial_fold_lines es ~drop_endlines f acc r
+
+    let read_lines es ~drop_endlines r =
+      let add _n acc s = Either.Left (s :: acc) in
+      List.rev (partial_fold_lines es ~drop_endlines add [] r)
   end
 
   module Writer = struct

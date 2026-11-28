@@ -1,3 +1,6 @@
+
+- Add `Bytes.Reader.{partial_fold_lines,fold_lines,read_lines}`.
+
 v0.4.1 2026-09-12 Zagreb
 ------------------------
 

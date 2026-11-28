@@ -3,6 +3,21 @@
    SPDX-License-Identifier: ISC
   ---------------------------------------------------------------------------*)
 
+let either_retract = function (* available in OCaml >= 5.4 *)
+| Either.Left v -> v | Either.Right v -> v
+
+let string_is_empty s = (* available in OCaml >= 5.5 *)
+  Int.equal (String.length s) 0
+
+let array_find_index p a = (* available in OCaml >= 5.1 *)
+  let n = Array.length a in
+  let rec loop i =
+    if i = n then None
+    else if p (Array.unsafe_get a i) then Some i
+    else loop (succ i)
+  in
+  loop 0
+
 module Bytes = struct
   include Bytes
 
@@ -664,7 +679,7 @@ module Bytes = struct
           if i = String.length s then { accept = s; next } else
           let byte = String.get s i in
           let n =
-            match Array.find_index (fun (b, _) -> Char.equal byte b) next with
+            match array_find_index (fun (b, _) -> Char.equal byte b) next with
             | None -> -1 | Some i -> i
           in
           let node = if n = -1 then empty else snd (Array.get next n) in
@@ -723,7 +738,7 @@ module Bytes = struct
       let slen = String.length s in
       if start >= slen then slen, "" else
       let i = ref start and el = ref "" and state = ref m in
-      while (!i < slen && String.is_empty !el) do
+      while (!i < slen && string_is_empty !el) do
         let next = Bytes_matcher.add_byte !state (String.unsafe_get s !i) in
         if Bytes_matcher.is_fail next
         then (if !state == m then incr i else state := m) else
@@ -735,12 +750,12 @@ module Bytes = struct
               Bytes_matcher.add_byte next (String.unsafe_get s (!i + 1))
             in
             let accept = Bytes_matcher.accept next' in
-            if String.is_empty accept
+            if string_is_empty accept
             then (incr i; el := endline)
             else (i := !i + 2; el := accept) (* can only be CRLF *)
         | endline -> incr i; el := endline
       done;
-      if String.is_empty !el then slen, "" else (!i - (String.length !el)), !el
+      if string_is_empty !el then slen, "" else (!i - (String.length !el)), !el
 
     (* Detaching newlines *)
 
@@ -796,7 +811,7 @@ module Bytes = struct
         end
       done;
       if Buffer.length buf <> 0
-      then Either.retract (f !lineno !acc (Buffer.contents buf))
+      then either_retract (f !lineno !acc (Buffer.contents buf))
       else !acc
 
     type 'a state = Scanning | Matching of 'a | After_endline of string * int
@@ -824,7 +839,7 @@ module Bytes = struct
           let b = Bytes.get (Slice.bytes s) (Slice.first s) in
           Bytes_matcher.accept (Bytes_matcher.add_byte state b)
         in
-        if String.is_empty accept
+        if string_is_empty accept
         then After_endline ("\r", 0)
         else After_endline (accept, 1) (* can only be CRLF *)
       end else
@@ -832,7 +847,7 @@ module Bytes = struct
       let bytes = Slice.bytes s in
       let first = Slice.first s and last = Slice.last s in
       let i = ref first and el = ref "" and state = ref state in
-      while (!i <= last && String.is_empty !el) do
+      while (!i <= last && string_is_empty !el) do
         let next = Bytes_matcher.add_byte !state (Bytes.unsafe_get bytes !i) in
         if Bytes_matcher.is_fail next
         then (if !state == m then incr i else state := m) else
@@ -844,12 +859,12 @@ module Bytes = struct
               Bytes_matcher.add_byte next (Bytes.unsafe_get bytes (!i + 1))
             in
             let accept = Bytes_matcher.accept next' in
-            if String.is_empty accept
+            if string_is_empty accept
             then (incr i; el := endline)
             else (i := !i + 2; el := accept) (* can only be CRLF *)
         | endline -> incr i; el := endline; state := next
       done;
-      if String.is_empty !el
+      if string_is_empty !el
       then (if !state == m then Scanning else Matching !state) else
       if !el = "\r" && !i > last then (* delay for CRLF *) Matching !state else
       After_endline (!el, !i - first)
@@ -860,7 +875,7 @@ module Bytes = struct
         | Scanning ->
             if Slice.is_eod s then begin
               if Buffer.length buf <> 0
-              then Either.retract (f lineno acc (Buffer.contents buf))
+              then either_retract (f lineno acc (Buffer.contents buf))
               else acc
             end else begin
               Slice.add_to_buffer buf s;
